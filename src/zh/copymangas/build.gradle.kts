@@ -6,9 +6,8 @@ plugins {
 
 keiyoushi {
     name = "CopyMangas"
-    versionCode = 58
+    versionCode = 59
     contentWarning = ContentWarning.SAFE
-    libVersion = "1.6"
 
     source {
         name = "拷贝漫画"

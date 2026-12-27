@@ -11,20 +11,22 @@ import androidx.preference.ListPreference
 import androidx.preference.PreferenceScreen
 import androidx.preference.SwitchPreferenceCompat
 import com.luhuiguo.chinese.ChineseUtils
-import eu.kanade.tachiyomi.network.GET
 import eu.kanade.tachiyomi.source.ConfigurableSource
 import eu.kanade.tachiyomi.source.model.Filter
 import eu.kanade.tachiyomi.source.model.FilterList
-import eu.kanade.tachiyomi.source.model.MangasPage
-import eu.kanade.tachiyomi.source.model.Page
-import eu.kanade.tachiyomi.source.model.SChapter
-import eu.kanade.tachiyomi.source.model.SManga
-import eu.kanade.tachiyomi.source.model.SMangaUpdate
 import keiyoushi.annotation.Source
+import keiyoushi.network.DEFAULT_CACHE_CONTROL
+import keiyoushi.network.Fetch
+import keiyoushi.network.fetch
 import keiyoushi.network.get
 import keiyoushi.network.post
 import keiyoushi.network.rateLimit
 import keiyoushi.source.KeiSource
+import keiyoushi.source.model.MangasPage
+import keiyoushi.source.model.Page
+import keiyoushi.source.model.SChapter
+import keiyoushi.source.model.SManga
+import keiyoushi.source.model.SMangaUpdate
 import keiyoushi.utils.firstInstanceOrNull
 import keiyoushi.utils.getPreferencesLazy
 import keiyoushi.utils.parseAs
@@ -43,6 +45,8 @@ import javax.net.ssl.SSLContext
 import javax.net.ssl.X509TrustManager
 import kotlin.concurrent.thread
 import kotlin.time.Duration.Companion.seconds
+import eu.kanade.tachiyomi.source.model.SChapter as LibSChapter
+import eu.kanade.tachiyomi.source.model.SManga as LibSManga
 
 @Source
 abstract class CopyMangas :
@@ -167,7 +171,6 @@ abstract class CopyMangas :
 
     private val webHeaders: Headers
         get() = headers.newBuilder()
-            .set("Referer", "$baseUrl/")
             .set("Origin", baseUrl)
             .build()
 
@@ -188,7 +191,7 @@ abstract class CopyMangas :
                 .addEncoded("salt", salt)
                 .build()
             val headers = apiHeaders.newBuilder().setToken().build()
-            val response = client.post("${getUrl("api")}/api/v3/login", headers, formBody, ensureSuccess = false)
+            val response = client.post("${getUrl("api")}/api/v3/login", headers, Fetch.XHR, formBody, ensureSuccess = false)
             if (response.code != 200) {
                 results["message"] =
                     response.parseAs<ResultMessageDto>().message
@@ -211,7 +214,7 @@ abstract class CopyMangas :
             val headers = apiHeaders.newBuilder()
                 .setToken(token)
                 .build()
-            return client.get("${getUrl("api")}/api/v3/member/info", headers, ensureSuccess = false).use {
+            return client.get("${getUrl("api")}/api/v3/member/info", headers, Fetch.XHR, ensureSuccess = false).use {
                 it.code == 200
             }
         } catch (e: Exception) {
@@ -224,7 +227,7 @@ abstract class CopyMangas :
         MangaDto.convertToSc = preferences.getBoolean(SC_TITLE_PREF, false)
     }
 
-    override suspend fun getPopularManga(page: Int): MangasPage {
+    override suspend fun getPopularMangaList(page: Int): MangasPage {
         val offset = PAGE_SIZE * (page - 1)
         return getMangaList(
             "${getUrl("api")}/api/v3/comics?limit=$PAGE_SIZE&offset=$offset&free_type=1&ordering=-popular&theme=&top=",
@@ -232,12 +235,12 @@ abstract class CopyMangas :
     }
 
     private suspend fun getMangaList(url: String): MangasPage {
-        val page = client.get(url, apiHeaders).parseAs<ResultDto<ListDto<MangaDto>>>().results
+        val page = client.get(url, apiHeaders, Fetch.XHR).parseAs<ResultDto<ListDto<MangaDto>>>().results
         val hasNextPage = page.offset + page.limit < page.total
         return MangasPage(page.list.map { it.toSManga() }, hasNextPage)
     }
 
-    override suspend fun getLatestUpdates(page: Int): MangasPage {
+    override suspend fun getLatestMangaList(page: Int): MangasPage {
         val offset = PAGE_SIZE * (page - 1)
         return getMangaList(
             "${getUrl("api")}/api/v3/comics?limit=$PAGE_SIZE&offset=$offset&free_type=1&ordering=-datetime_updated&theme=&top=",
@@ -283,7 +286,7 @@ abstract class CopyMangas :
             }
         }
 
-        val response = client.get(builder.build(), headersBuilder.build())
+        val response = client.get(builder.build(), headersBuilder.build(), Fetch.XHR)
         val page = if (response.request.url.pathSegments.last().startsWith("comic")) {
             response.parseAs<ResultDto<ListDto<MangaDto>>>().results
         } else {
@@ -303,14 +306,39 @@ abstract class CopyMangas :
     private suspend fun getMangaDetails(mangaSlug: String): MangaWrapperDto = client.get(
         "${getUrl("api")}/api/v3/comic2/$mangaSlug?platform=1&_update=true",
         apiHeaders,
+        Fetch.XHR,
     ).parseAs<ResultDto<MangaWrapperDto>>().results
 
-    suspend fun getMangaDetails(manga: SManga): SManga = getMangaDetails(manga.url.removePrefix(MangaDto.URL_PREFIX)).toSMangaDetails()
+    // Kept for Animetail compatibility (see proguard-rules.pro)
+    suspend fun getMangaDetails(manga: LibSManga): LibSManga = getMangaDetails(manga.url.removePrefix(MangaDto.URL_PREFIX)).toSMangaDetails().toCompatLibSManga()
 
-    suspend fun getChapterList(manga: SManga): List<SChapter> {
+    suspend fun getChapterList(manga: LibSManga): List<LibSChapter> {
         val mangaSlug = manga.url.removePrefix(MangaDto.URL_PREFIX)
         val mangaDetails = getMangaDetails(mangaSlug)
-        return fetchChapterList(mangaSlug, mangaDetails.groups)
+        return fetchChapterList(mangaSlug, mangaDetails.groups).map { it.toCompatLibSChapter() }
+    }
+
+    private fun SManga.toCompatLibSManga(): LibSManga = LibSManga.create().apply {
+        url = this@toCompatLibSManga.url
+        title = this@toCompatLibSManga.title
+        artist = this@toCompatLibSManga.artist
+        author = this@toCompatLibSManga.author
+        description = this@toCompatLibSManga.description
+        genre = this@toCompatLibSManga.genres.joinToString().ifEmpty { null }
+        status = when (this@toCompatLibSManga.status) {
+            SManga.Status.ONGOING -> LibSManga.ONGOING
+            SManga.Status.COMPLETED -> LibSManga.COMPLETED
+            else -> LibSManga.UNKNOWN
+        }
+        thumbnail_url = this@toCompatLibSManga.thumbnailUrl
+        initialized = this@toCompatLibSManga.initialized
+    }
+
+    private fun SChapter.toCompatLibSChapter(): LibSChapter = LibSChapter.create().apply {
+        url = this@toCompatLibSChapter.url
+        name = this@toCompatLibSChapter.name
+        date_upload = this@toCompatLibSChapter.dateUpload
+        scanlator = this@toCompatLibSChapter.scanlators.joinToString().ifEmpty { null }
     }
 
     private suspend fun fetchChapterList(manga: String, groups: ChapterGroups?): List<SChapter> {
@@ -334,6 +362,7 @@ abstract class CopyMangas :
             val chapters = client.get(
                 "${getUrl("api")}/api/v3/comic/$manga/group/$key/chapters?limit=$CHAPTER_PAGE_SIZE&offset=$offset&_update=true",
                 apiHeaders,
+                Fetch.XHR,
             ).parseAs<ResultDto<ListDto<ChapterDto>>>().results
             result.ensureCapacity(chapters.total)
             chapters.list.mapTo(result) { it.toSChapter(groupName) }
@@ -343,22 +372,18 @@ abstract class CopyMangas :
         return result.asReversed()
     }
 
-    override suspend fun fetchMangaUpdate(
+    override suspend fun getMangaUpdate(
         manga: SManga,
         chapters: List<SChapter>,
         fetchDetails: Boolean,
         fetchChapters: Boolean,
     ): SMangaUpdate {
-        if (!fetchDetails && !fetchChapters) {
-            return SMangaUpdate(manga, chapters)
-        }
-
         val mangaSlug = manga.url.removePrefix(MangaDto.URL_PREFIX)
         val mangaDetails = getMangaDetails(mangaSlug)
-        val updatedManga = if (fetchDetails) mangaDetails.toSMangaDetails() else manga
-        val chapterList = if (fetchChapters) fetchChapterList(mangaSlug, mangaDetails.groups) else chapters
-
-        return SMangaUpdate(updatedManga, chapterList)
+        return SMangaUpdate(
+            manga = { if (fetchDetails) mangaDetails.toSMangaDetails() else manga },
+            chapters = { if (fetchChapters) fetchChapterList(mangaSlug, mangaDetails.groups) else chapters },
+        )
     }
 
     override fun getChapterUrl(chapter: SChapter) = baseUrl + chapter.url.replace("/chapter2/", "/chapter/")
@@ -370,7 +395,7 @@ abstract class CopyMangas :
             "$apiUrl/api/v3${chapter.url}"
         }
         val chapterId = url.toHttpUrl().pathSegments.last()
-        val result = client.get("$url?platform=1&_update=true", apiHeaders)
+        val result = client.get("$url?platform=1&_update=true", apiHeaders, Fetch.XHR)
             .parseAs<ResultDto<ChapterPageListWrapperDto>>().results
         val images = result.chapter.contents
         val orders = result.chapter.words
@@ -394,13 +419,23 @@ abstract class CopyMangas :
     }
 
     private var imageQuality = preferences.getString(QUALITY_PREF, QUALITY[0])
-    override fun imageRequest(page: Page): Request {
+    override fun getImageRequest(page: Page): Request {
         var imageUrl = page.imageUrl!!
         if (page.url == COMMENTS_FLAG) {
-            return GET(imageUrl, apiHeaders).newBuilder().tag(String::class, COMMENTS_FLAG).build()
+            return Request.Builder()
+                .url(imageUrl)
+                .headers(apiHeaders)
+                .cacheControl(DEFAULT_CACHE_CONTROL)
+                .fetch(Fetch.XHR)
+                .tag(String::class, COMMENTS_FLAG)
+                .build()
         }
         imageUrl = imageQualityRegex.replace(imageUrl, "c${imageQuality}x.")
-        return GET(imageUrl, webHeaders)
+        return Request.Builder()
+            .url(imageUrl)
+            .headers(webHeaders)
+            .cacheControl(DEFAULT_CACHE_CONTROL)
+            .build()
     }
 
     private fun chapterCommentsUrl(chapterId: String) = "$apiUrl/api/v3/roasts?chapter_id=$chapterId&limit=30&offset=0&_update=true"
@@ -424,6 +459,7 @@ abstract class CopyMangas :
     override suspend fun fetchFilterData(): JsonElement = client.get(
         "${getUrl("api")}/api/v3/theme/comic/count?limit=500&offset=0&free_type=1",
         apiHeaders,
+        Fetch.XHR,
     ).parseAs()
 
     override fun getFilterList(data: JsonElement?): FilterList {

@@ -16,10 +16,8 @@ import okhttp3.ResponseBody.Companion.asResponseBody
 import okio.Buffer
 
 fun parseChapterComments(response: Response): List<String> {
-    val comments = response.use {
-        it.body.string().parseAs<ResultDto<ListDto<CommentDto>>>().results.list.map { comment ->
-            "${comment.user_name}：${comment.comment}"
-        }
+    val comments = response.parseAs<ResultDto<ListDto<CommentDto>>>().results.list.map { comment ->
+        "${comment.user_name}：${comment.comment}"
     }
     return comments.ifEmpty { listOf("暂无吐槽") }
 }

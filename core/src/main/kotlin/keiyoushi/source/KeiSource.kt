@@ -5,45 +5,68 @@ import com.squareup.zstd.okio.zstdCompress
 import com.squareup.zstd.okio.zstdDecompress
 import eu.kanade.tachiyomi.source.model.Filter
 import eu.kanade.tachiyomi.source.model.FilterList
-import eu.kanade.tachiyomi.source.model.MangasPage
-import eu.kanade.tachiyomi.source.model.Page
-import eu.kanade.tachiyomi.source.model.SChapter
-import eu.kanade.tachiyomi.source.model.SManga
-import eu.kanade.tachiyomi.source.model.SMangaUpdate
 import eu.kanade.tachiyomi.source.online.HttpSource
+import keiyoushi.network.BaseUrlFetchInterceptor
+import keiyoushi.network.BrowserCallInterceptor
+import keiyoushi.network.BrowserHeadersInterceptor
 import keiyoushi.network.CacheControlInterceptor
+import keiyoushi.network.Deflate
+import keiyoushi.network.Fetch
 import keiyoushi.network.RateLimitInterceptor
+import keiyoushi.network.fetch
+import keiyoushi.network.kind
+import keiyoushi.source.internal.AppSupport
+import keiyoushi.source.internal.once
+import keiyoushi.source.model.MangasPage
+import keiyoushi.source.model.Page
+import keiyoushi.source.model.SChapter
+import keiyoushi.source.model.SManga
+import keiyoushi.source.model.SMangaUpdate
+import keiyoushi.source.model.toCore
+import keiyoushi.source.model.toLib
 import keiyoushi.utils.applicationContext
 import keiyoushi.utils.firstInstanceOrNull
 import keiyoushi.utils.jsonInstance
 import kotlinx.coroutines.DelicateCoroutinesApi
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.GlobalScope
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.okio.decodeFromBufferedSource
 import kotlinx.serialization.json.okio.encodeToBufferedSink
 import okhttp3.CompressionInterceptor
+import okhttp3.Dispatcher
 import okhttp3.Gzip
 import okhttp3.Headers
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
-import okhttp3.Response
+import okhttp3.Request
 import okhttp3.brotli.Brotli
 import okhttp3.brotli.BrotliInterceptor
 import okhttp3.zstd.Zstd
 import okio.buffer
 import okio.sink
 import okio.source
-import rx.Observable
 import java.io.File
 import java.io.IOException
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.time.Duration.Companion.days
+import kotlin.time.Duration.Companion.seconds
+import eu.kanade.tachiyomi.source.model.MangasPage as LibMangasPage
+import eu.kanade.tachiyomi.source.model.Page as LibPage
+import eu.kanade.tachiyomi.source.model.SChapter as LibSChapter
+import eu.kanade.tachiyomi.source.model.SManga as LibSManga
+import eu.kanade.tachiyomi.source.model.SMangaUpdate as LibSMangaUpdate
+
+private val BASE_URL_FETCH_TIMEOUT = 10.seconds
 
 abstract class KeiSource : HttpSource() {
 
@@ -102,6 +125,11 @@ abstract class KeiSource : HttpSource() {
                 }
             }
 
+            // first, so source interceptors only see the fetched url
+            fetchableBaseUrl?.let { preferences ->
+                addInterceptor(BaseUrlFetchInterceptor({ baseUrl }) { fetchBaseUrlsBlocking(preferences) })
+            }
+
             configureClient()
 
             // cf interceptor below source specific interceptors
@@ -114,11 +142,15 @@ abstract class KeiSource : HttpSource() {
                 }
             }
 
-            // last application interceptor
-            addInterceptor(CompressionInterceptor(Brotli, Gzip, Zstd))
+            // the browser headers for requests with a Fetch
+            addInterceptor(BrowserCallInterceptor({ baseUrl }, { imageFetch }))
+            // last application interceptor; the encodings and order browsers send
+            addInterceptor(CompressionInterceptor(Gzip, Deflate, Brotli, Zstd))
 
             // allow caching when server doesn't explicitly say anything
             addNetworkInterceptor(CacheControlInterceptor())
+
+            addNetworkInterceptor(BrowserHeadersInterceptor)
 
             // keep the source's rate limiter as the last network interceptor
             networkInterceptors().apply {
@@ -132,16 +164,49 @@ abstract class KeiSource : HttpSource() {
     }
 
     /**
+     * Base url preferences of a source overriding [fetchBaseUrls].
+     * Do not override by hand.
+     */
+    protected open val fetchableBaseUrl: FetchableBaseUrl? get() = null
+
+    /**
+     * Fetches the site's current base urls, in the site's order: one url, or every mirror it lists.
+     *
+     * Needs a `mirrors(...)` or `custom(...)` baseUrl. Runs once per source per app launch, before its first request:
+     * the urls replace the mirror list, or the first one becomes the custom url and its default.
+     *
+     * @param client the client to use for the lookup: requests on [KeiSource.client] wait for it to finish.
+     */
+    protected open suspend fun fetchBaseUrls(client: OkHttpClient): List<String> = emptyList()
+
+    private fun fetchBaseUrlsBlocking(preferences: FetchableBaseUrl) {
+        // Without the interceptor that waits for this lookup, and with its own request slots
+        val lookupClient = client.newBuilder()
+            .dispatcher(Dispatcher())
+            .callTimeout(BASE_URL_FETCH_TIMEOUT)
+            .apply { interceptors().removeAll { it is BaseUrlFetchInterceptor } }
+            .build()
+        try {
+            val urls = runBlocking { withTimeout(BASE_URL_FETCH_TIMEOUT) { fetchBaseUrls(lookupClient) } }
+                .mapNotNull { it.toHttpUrlOrNull()?.resolve("/")?.toString()?.removeSuffix("/") }
+                .distinct()
+            if (urls.isNotEmpty()) preferences.update(urls)
+        } catch (e: Exception) {
+            Log.e(name, "Failed to fetch base urls", e)
+        }
+    }
+
+    /**
      * Customizes the base Headers builder. Subclasses can override this to append source-specific
      * headers.
      *
-     * Note: "User-Agent", "Referer", and "Origin" are already added by default.
+     * Note: `User-Agent` and `Referer` are set here. The other browser headers, `Origin` included, are added per
+     * request kind; headers set here or on a request are kept.
      */
     protected open fun Headers.Builder.configureHeaders(): Headers.Builder = this
 
     final override fun headersBuilder() = super.headersBuilder()
         .set("Referer", "$baseUrl/")
-        .set("Origin", baseUrl)
         .configureHeaders()
 
     /**
@@ -150,7 +215,9 @@ abstract class KeiSource : HttpSource() {
      * @param page The page number to retrieve.
      * @return A [MangasPage] containing the list of manga and whether there is a next page.
      */
-    abstract override suspend fun getPopularManga(page: Int): MangasPage
+    abstract suspend fun getPopularMangaList(page: Int): MangasPage
+
+    final override suspend fun getPopularManga(page: Int): LibMangasPage = getPopularMangaList(page).toLib()
 
     /**
      * Whether the source supports fetching a list of latest manga updates.
@@ -163,7 +230,9 @@ abstract class KeiSource : HttpSource() {
      * @param page The page number to retrieve.
      * @return A [MangasPage] containing the list of updated manga and whether there is a next page.
      */
-    abstract override suspend fun getLatestUpdates(page: Int): MangasPage
+    abstract suspend fun getLatestMangaList(page: Int): MangasPage
+
+    final override suspend fun getLatestUpdates(page: Int): LibMangasPage = getLatestMangaList(page).toLib()
 
     /**
      * Fetches a page of manga matching the query and filters.
@@ -182,7 +251,7 @@ abstract class KeiSource : HttpSource() {
      * @param url The [HttpUrl] of the manga.
      * @return The [SManga] details if resolved successfully, or null.
      */
-    protected open suspend fun getMangaByUrl(url: HttpUrl): SManga? = throw Exception("getMangaByUrl not implemented")
+    protected open suspend fun getMangaByUrl(url: HttpUrl): SManga? = throw UnsupportedOperationException("getMangaByUrl not implemented")
 
     /**
      * Fetches a page of manga list from given url.
@@ -198,23 +267,22 @@ abstract class KeiSource : HttpSource() {
         return MangasPage(listOfNotNull(manga), hasNextPage = false)
     }
 
-    final override suspend fun getSearchManga(page: Int, query: String, filters: FilterList): MangasPage {
+    final override suspend fun getSearchManga(page: Int, query: String, filters: FilterList): LibMangasPage {
         query.toHttpUrlOrNull()?.also { url ->
-            return getMangasByUrl(url, page)
+            return getMangasByUrl(url, page).toLib()
         }
 
-        return getSearchMangaList(page, query, filters)
+        return getSearchMangaList(page, query, filters).toLib()
     }
 
     private val filterFetchInFlight = AtomicBoolean(false)
     private val filterFetchAttemptCount = AtomicInteger(0)
     private val maxFilterFetchAttempts = 3
-    private val filterCacheDir: File by lazy {
-        applicationContext.cacheDir.resolve("source_$id").apply { mkdirs() }
-    }
-    private val filterCacheFile: File by lazy {
+    private val filterCacheDir: File get() =
+        applicationContext.cacheDir.resolve("source_$id")
+            .apply { mkdirs() }
+    private val filterCacheFile: File get() =
         filterCacheDir.resolve("filters.json.zst")
-    }
 
     /**
      * Whether this source fetches its filters from the network
@@ -301,7 +369,6 @@ abstract class KeiSource : HttpSource() {
     }
 
     private fun writeFilterCache(data: JsonElement) {
-        filterCacheDir.mkdirs()
         val tmpFile = File.createTempFile("filters", ".tmp", filterCacheDir)
 
         try {
@@ -354,7 +421,7 @@ abstract class KeiSource : HttpSource() {
      * @param fetchDetails Whether to include updated manga details.
      * @param fetchChapters Whether to include available chapters.
      */
-    abstract suspend fun fetchMangaUpdate(
+    abstract suspend fun getMangaUpdate(
         manga: SManga,
         chapters: List<SChapter>,
         fetchDetails: Boolean,
@@ -364,31 +431,47 @@ abstract class KeiSource : HttpSource() {
     private val updatesInFlight = ConcurrentHashMap<String, Boolean>()
 
     final override suspend fun getMangaUpdate(
-        manga: SManga,
-        chapters: List<SChapter>,
+        manga: LibSManga,
+        chapters: List<LibSChapter>,
         fetchDetails: Boolean,
         fetchChapters: Boolean,
-    ): SMangaUpdate {
+    ): LibSMangaUpdate {
         check(fetchDetails || fetchChapters) { "getMangaUpdate called with nothing to fetch (fetchDetails=false, fetchChapters=false)" }
 
-        check(updatesInFlight.putIfAbsent(manga.url, true) == null) { "getMangaUpdate must not be called concurrently for same manga" }
+        val key = manga.url
+        check(updatesInFlight.putIfAbsent(key, true) == null) { "getMangaUpdate must not be called concurrently for same manga" }
 
         try {
-            val update = fetchMangaUpdate(manga, chapters, fetchDetails, fetchChapters)
+            val update = getMangaUpdate(manga.toCore(), chapters.map { it.toCore() }, fetchDetails, fetchChapters)
+            // Shared by details and related, so the source's details callback runs once
+            val updatedManga = once(update.manga)
+            val details: suspend () -> LibSManga = { updatedManga().toLib() }
+            val chapterList: suspend () -> List<LibSChapter> = { update.chapters().map { it.toLib() } }
 
-            return SMangaUpdate(
-                manga = update.manga.apply { initialized = true },
-                chapters = update.chapters,
-            )
+            // The app runs the callbacks itself, only waiting for what it needs
+            if (AppSupport.callbackUpdate) {
+                val related: (suspend () -> List<LibSManga>)? = if (supportsRelatedMangas) {
+                    { getRelatedMangaList(updatedManga()).map { it.toLib() } }
+                } else {
+                    null
+                }
+                return LibSMangaUpdate(details, chapterList, related)
+            }
+
+            return coroutineScope {
+                val detailsAsync = async { details() }
+                val chaptersAsync = async { chapterList() }
+                LibSMangaUpdate(detailsAsync.await(), chaptersAsync.await())
+            }
         } finally {
-            updatesInFlight.remove(manga.url)
+            updatesInFlight.remove(key)
         }
     }
 
     /**
      * Whether the source supports retrieving related manga.
      *
-     * Only works on Komikku
+     * Works on Komikku, and on apps with tachiyomix 1.7 through `SMangaUpdate.related`
      */
     override val supportsRelatedMangas get() = false
 
@@ -408,12 +491,14 @@ abstract class KeiSource : HttpSource() {
     /**
      * Fetches a list of related manga for the specified manga.
      *
-     * Only works on Komikku
+     * Works on Komikku, and on apps with tachiyomix 1.7 through `SMangaUpdate.related`
      *
      * @param manga The reference manga.
      * @return A list of related [SManga].
      */
-    override suspend fun fetchRelatedMangaList(manga: SManga): List<SManga> = emptyList()
+    open suspend fun getRelatedMangaList(manga: SManga): List<SManga> = emptyList()
+
+    final override suspend fun fetchRelatedMangaList(manga: LibSManga): List<LibSManga> = getRelatedMangaList(manga.toCore()).map { it.toLib() }
 
     /**
      * Returns the absolute web URL for the provided manga.
@@ -422,7 +507,9 @@ abstract class KeiSource : HttpSource() {
      * @param manga The manga.
      * @return The absolute URL of the manga.
      */
-    override fun getMangaUrl(manga: SManga): String = baseUrl + manga.url
+    open fun getMangaUrl(manga: SManga): String = baseUrl + manga.url
+
+    final override fun getMangaUrl(manga: LibSManga): String = getMangaUrl(manga.toCore())
 
     /**
      * Returns the absolute web URL for the provided chapter.
@@ -431,7 +518,9 @@ abstract class KeiSource : HttpSource() {
      * @param chapter The chapter.
      * @return The absolute URL of the chapter.
      */
-    override fun getChapterUrl(chapter: SChapter): String = baseUrl + chapter.url
+    open fun getChapterUrl(chapter: SChapter): String = baseUrl + chapter.url
+
+    final override fun getChapterUrl(chapter: LibSChapter): String = getChapterUrl(chapter.toCore())
 
     /**
      * Get the list of pages a chapter has. Pages should be returned
@@ -440,85 +529,51 @@ abstract class KeiSource : HttpSource() {
      * @param chapter the chapter.
      * @return the pages for the chapter.
      */
-    abstract override suspend fun getPageList(chapter: SChapter): List<Page>
+    abstract suspend fun getPageList(chapter: SChapter): List<Page>
 
-    @Deprecated("Hidden", level = DeprecationLevel.HIDDEN)
-    @Suppress("DEPRECATION")
-    final override fun fetchPopularManga(page: Int): Observable<MangasPage> = super.fetchPopularManga(page)
+    final override suspend fun getPageList(chapter: LibSChapter): List<LibPage> = getPageList(chapter.toCore()).map { it.toLib() }
 
-    @Deprecated("Hidden", level = DeprecationLevel.HIDDEN)
-    final override fun popularMangaRequest(page: Int) = throw UnsupportedOperationException()
+    /**
+     * Returns the image url for [page]. Only called when [Page.imageUrl] is null.
+     *
+     * @param page the page whose image url has to be fetched.
+     */
+    open suspend fun getImageUrl(page: Page): String = throw UnsupportedOperationException("getImageUrl not implemented")
 
-    @Deprecated("Hidden", level = DeprecationLevel.HIDDEN)
-    final override fun popularMangaParse(response: Response) = throw UnsupportedOperationException()
+    final override suspend fun getImageUrl(page: LibPage): String = getImageUrl(page.toCore())
 
-    @Deprecated("Hidden", level = DeprecationLevel.HIDDEN)
-    @Suppress("DEPRECATION")
-    final override fun fetchLatestUpdates(page: Int): Observable<MangasPage> = super.fetchLatestUpdates(page)
+    /**
+     * How page images and the covers the app loads go out: [Fetch.IMAGE] sends the headers a browser sends for them;
+     * [Fetch.NONE] sends them as built.
+     */
+    protected open val imageFetch: Fetch get() = Fetch.IMAGE
 
-    @Deprecated("Hidden", level = DeprecationLevel.HIDDEN)
-    final override fun latestUpdatesRequest(page: Int) = throw UnsupportedOperationException()
+    /**
+     * Builds the request for a page's image. A GET without a [Fetch] is sent with [imageFetch].
+     *
+     * @param page the page.
+     * @return the request for its image.
+     */
+    protected open fun getImageRequest(page: Page): Request = Request.Builder()
+        .url(page.imageUrl!!)
+        .headers(headers)
+        .build()
 
-    @Deprecated("Hidden", level = DeprecationLevel.HIDDEN)
-    final override fun latestUpdatesParse(response: Response) = throw UnsupportedOperationException()
+    final override fun imageRequest(page: LibPage): Request {
+        val request = getImageRequest(page.toCore())
+        val image = request.kind == null && request.method == "GET"
+        return if (image) request.newBuilder().fetch(imageFetch).build() else request
+    }
 
-    @Deprecated("Hidden", level = DeprecationLevel.HIDDEN)
-    @Suppress("DEPRECATION")
-    final override fun fetchSearchManga(page: Int, query: String, filters: FilterList): Observable<MangasPage> = super.fetchSearchManga(page, query, filters)
+    /** Returns the request for the music of [Page.musicKey]; a GET without a [Fetch] goes out as [Fetch.MEDIA]. */
+    protected open suspend fun getMusicRequest(page: Page): Request = Request.Builder()
+        .url(page.musicKey!!)
+        .headers(headers)
+        .build()
 
-    @Deprecated("Hidden", level = DeprecationLevel.HIDDEN)
-    final override fun searchMangaRequest(page: Int, query: String, filters: FilterList) = throw UnsupportedOperationException()
-
-    @Deprecated("Hidden", level = DeprecationLevel.HIDDEN)
-    final override fun searchMangaParse(response: Response) = throw UnsupportedOperationException()
-
-    @Deprecated("Hidden", level = DeprecationLevel.HIDDEN)
-    @Suppress("DEPRECATION")
-    final override fun fetchMangaDetails(manga: SManga): Observable<SManga> = super.fetchMangaDetails(manga)
-
-    @Deprecated("Hidden", level = DeprecationLevel.HIDDEN)
-    final override fun mangaDetailsRequest(manga: SManga) = throw UnsupportedOperationException()
-
-    @Deprecated("Hidden", level = DeprecationLevel.HIDDEN)
-    final override fun mangaDetailsParse(response: Response) = throw UnsupportedOperationException()
-
-    @Deprecated("Hidden", level = DeprecationLevel.HIDDEN)
-    final override fun relatedMangaListRequest(manga: SManga) = throw UnsupportedOperationException()
-
-    @Deprecated("Hidden", level = DeprecationLevel.HIDDEN)
-    final override fun relatedMangaListParse(response: Response): List<SManga> = throw UnsupportedOperationException()
-
-    @Deprecated("Hidden", level = DeprecationLevel.HIDDEN)
-    @Suppress("DEPRECATION")
-    final override fun fetchChapterList(manga: SManga): Observable<List<SChapter>> = super.fetchChapterList(manga)
-
-    @Deprecated("Hidden", level = DeprecationLevel.HIDDEN)
-    final override fun chapterListRequest(manga: SManga) = throw UnsupportedOperationException()
-
-    @Deprecated("Hidden", level = DeprecationLevel.HIDDEN)
-    final override fun chapterListParse(response: Response) = throw UnsupportedOperationException()
-
-    @Deprecated("Hidden", level = DeprecationLevel.HIDDEN)
-    @Suppress("DEPRECATION")
-    final override fun prepareNewChapter(chapter: SChapter, manga: SManga) = super.prepareNewChapter(chapter, manga)
-
-    @Deprecated("Hidden", level = DeprecationLevel.HIDDEN)
-    @Suppress("DEPRECATION")
-    final override fun fetchPageList(chapter: SChapter): Observable<List<Page>> = super.fetchPageList(chapter)
-
-    @Deprecated("Hidden", level = DeprecationLevel.HIDDEN)
-    final override fun pageListRequest(chapter: SChapter) = throw UnsupportedOperationException()
-
-    @Deprecated("Hidden", level = DeprecationLevel.HIDDEN)
-    final override fun pageListParse(response: Response) = throw UnsupportedOperationException()
-
-    @Deprecated("Hidden", level = DeprecationLevel.HIDDEN)
-    @Suppress("DEPRECATION")
-    final override fun fetchImageUrl(page: Page): Observable<String> = super.fetchImageUrl(page)
-
-    @Deprecated("Hidden", level = DeprecationLevel.HIDDEN)
-    final override fun imageUrlRequest(page: Page) = throw UnsupportedOperationException()
-
-    @Deprecated("Hidden", level = DeprecationLevel.HIDDEN)
-    final override fun imageUrlParse(response: Response) = throw UnsupportedOperationException()
+    final override suspend fun musicRequest(page: LibPage): Request {
+        val request = getMusicRequest(page.toCore())
+        val media = request.kind == null && request.method == "GET"
+        return if (media) request.newBuilder().fetch(Fetch.MEDIA).build() else request
+    }
 }

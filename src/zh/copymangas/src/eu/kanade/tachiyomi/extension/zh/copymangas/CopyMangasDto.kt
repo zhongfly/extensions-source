@@ -1,11 +1,12 @@
 package eu.kanade.tachiyomi.extension.zh.copymangas
 
 import com.luhuiguo.chinese.ChineseUtils
-import eu.kanade.tachiyomi.source.model.SChapter
-import eu.kanade.tachiyomi.source.model.SManga
+import keiyoushi.source.model.SChapter
+import keiyoushi.source.model.SManga
+import keiyoushi.utils.tryParseDate
 import kotlinx.serialization.Serializable
-import java.text.SimpleDateFormat
-import java.util.Locale
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
 
 @Serializable
 class MangaDto(
@@ -18,16 +19,16 @@ class MangaDto(
     val theme: List<KeywordDto>? = null,
     val brief: String? = null,
 ) {
-    fun toSManga() = SManga.create().apply {
-        url = URL_PREFIX + path_word
+    fun toSManga() = SManga(
+        url = URL_PREFIX + path_word,
         title = if (convertToSc) {
             ChineseUtils.toSimplified(name)
         } else {
             name
-        }
-        author = this@MangaDto.author.joinToString { it.name }
-        thumbnail_url = cover.removeSuffix(".328x422.jpg")
-    }
+        },
+        author = author.joinToString { it.name },
+        thumbnailUrl = cover.removeSuffix(".328x422.jpg"),
+    )
 
     fun toSMangaDetails() = toSManga().apply {
         description = brief?.let {
@@ -37,14 +38,20 @@ class MangaDto(
                 it
             }
         }
-        genre = buildList {
-            this@MangaDto.region?.display?.let { add(it) }
-            this@MangaDto.theme.orEmpty().mapTo(this) { it.name }
-        }.joinToString { ChineseUtils.toSimplified(it) }
+        genres = buildList {
+            this@MangaDto.region?.display?.let { add(ChineseUtils.toSimplified(it)) }
+            this@MangaDto.theme.orEmpty().mapTo(this) { ChineseUtils.toSimplified(it.name) }
+        }
+        originalLanguage = when (this@MangaDto.region?.display) {
+            "日本" -> "ja"
+            "韓國", "韩国" -> "ko"
+            "中國", "中国" -> "zh"
+            else -> null
+        }
         status = when (this@MangaDto.status?.value) {
-            0 -> SManga.ONGOING
-            1 -> SManga.COMPLETED
-            else -> SManga.UNKNOWN
+            0 -> SManga.Status.ONGOING
+            1 -> SManga.Status.COMPLETED
+            else -> SManga.Status.UNKNOWN
         }
         initialized = true
     }
@@ -63,18 +70,19 @@ class ChapterDto(
     val comic_path_word: String,
     val datetime_created: String,
 ) {
-    fun toSChapter(group: String) = SChapter.create().apply {
-        url = "/comic/$comic_path_word/chapter2/$uuid"
+    fun toSChapter(group: String) = SChapter(
+        url = "/comic/$comic_path_word/chapter2/$uuid",
         name = if (group.isEmpty()) {
-            this@ChapterDto.name
+            name
         } else {
-            group + '：' + this@ChapterDto.name
-        }
-        date_upload = dateFormat.parse(datetime_created)?.time ?: 0
-    }
+            group + '：' + name
+        },
+        dateUpload = dateFormat.tryParseDate(datetime_created, CHINA),
+    )
 
     companion object {
-        val dateFormat by lazy { SimpleDateFormat("yyyy-MM-dd", Locale.ENGLISH) }
+        private val CHINA = ZoneId.of("Asia/Shanghai")
+        private val dateFormat = DateTimeFormatter.ofPattern("yyyy-MM-dd")
     }
 }
 

@@ -18,6 +18,8 @@ class MangaDto(
     val status: ValueDto? = null,
     val theme: List<KeywordDto>? = null,
     val brief: String? = null,
+    private val popular: Long?,
+    private val alias: String?,
 ) {
     fun toSManga() = SManga(
         url = URL_PREFIX + path_word,
@@ -53,6 +55,12 @@ class MangaDto(
             1 -> SManga.Status.COMPLETED
             else -> SManga.Status.UNKNOWN
         }
+        altTitles = alias.orEmpty()
+            .split(',')
+            .map(String::trim)
+            .filter { it.isNotEmpty() && it != title }
+            .distinct()
+        stats = SManga.Stats(views = popular)
         initialized = true
     }
 
